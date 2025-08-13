@@ -492,13 +492,14 @@ class DreamerTrainer(BaseRLModel):
             # interact with envs for collect_every steps
             for _ in range(collect_every):
                 # prepare actions: use actor on last posterior or zeros if replay empty
-                if self.replay.storage:
-                    # sample last stored episodes' last states to get a batch of starts
-                    # but for acting we need per-env actions; use actor with zeros
-                    # Simpler: sample random actions for initial exploration
-                    action = np.stack([self.envs.action_space.sample() for _ in range(self.n_envs)])
-                else:
-                    action = np.stack([self.envs.action_space.sample() for _ in range(self.n_envs)])
+                with torch.no_grad():
+                    action = self.actor(obs)  # get action from actor network
+                    action = action.cpu().numpy()
+
+                # optional exploration noise
+                action += np.random.normal(0, 0.1, size=action.shape)
+                # clip if action space is bounded
+                action = np.clip(action, self.envs.action_space.low, self.envs.action_space.high)
 
                 ## Handle both old gym (4 returns) and new gymnasium (5 returns) APIs
                 step_result = self.envs.step(action)
@@ -511,11 +512,17 @@ class DreamerTrainer(BaseRLModel):
                     # New gymnasium API: (obs, reward, terminated, truncated, info)
                     next_obs, rewards, term, trunc, infos = step_result
                 
+                print(  f"Rewards: {rewards[1]}, Terminated: {term[1]}, Truncated: {trunc[1]}")
+                
                 # Extract vision observations
                 next_obs = self._extract_vision_obs(next_obs)
                 
                 steps += self.n_envs
                 self.num_steps += self.n_envs
+                
+                done_flag = term[i] or trunc[i]
+                max_len = 100  # optional safeguard for very long episodes
+
                 
                 # store per-env
                 for i in range(self.n_envs):
@@ -523,7 +530,7 @@ class DreamerTrainer(BaseRLModel):
                     episode_acts[i].append(action[i])
                     episode_rews[i].append(rewards[i])
                     
-                    if len(episode_obs[i]) >= 100: #term[i] or trunc[i]:
+                    if done_flag or len(episode_obs[i]) >= max_len: 
                         final_reward = sum(episode_rews[i])
                         print(final_reward)
                         # 🔹 Final episode reward logging
@@ -549,9 +556,20 @@ class DreamerTrainer(BaseRLModel):
             # checkpointing
             if self.num_steps % self.checkpoint_every < self.n_envs:
                 chk_path = os.path.join(self.checkpoint_folder, f'dreamer_{self.num_steps}.pth')
-                torch.save({'rssm': self.rssm.state_dict(), 'obs_decoder': self.obs_decoder.state_dict(),
-                            'rew': self.reward_predictor.state_dict(), 'actor': self.actor.state_dict(), 'critic': self.critic.state_dict()}, chk_path)
-
+                torch.save({
+                    'rssm': self.rssm.state_dict(),
+                    'obs_decoder': self.obs_decoder.state_dict(),
+                    'rew': self.reward_predictor.state_dict(),
+                    'actor': self.actor.state_dict(),
+                    'critic': self.critic.state_dict(),
+                    'rssm_opt': self.rssm_optimizer.state_dict(),
+                    'actor_opt': self.actor_optimizer.state_dict(),
+                    'critic_opt': self.critic_optimizer.state_dict(),
+                    'rng_state': torch.get_rng_state(),
+                    'np_rng_state': np.random.get_state(),
+                    'num_steps': self.num_steps,
+                    'replay': self.replay.serialize(),  # if implemented
+                }, chk_path)
 
         print("Training finished. Time elapsed:", time.time() - start_time)
 
