@@ -57,7 +57,7 @@ DEFAULT_DREAMER_CONFIG = {
     "batch_size": 16,           # sequences per batch
 
     # Imagination rollout
-    "imagine_horizon": 15,
+    "imagine_horizon": 120,
     "discount": 0.99,
     "lambda": 0.95,
 
@@ -312,69 +312,95 @@ class DreamerTrainer(BaseRLModel):
             stats[k] /= max(1, iters)
         return stats
 
-    def imagine_and_update_actor_critic(self, starts):
-        """Fixed imagination and actor-critic update."""
+    def imagine_and_update_actor_critic(self, starts, num_variants=16, perturb_std=0.01):
+        """
+        Imagines multiple trajectories per starting latent by applying small perturbations,
+        then updates actor and critic based on all imagined rollouts.
+
+        Args:
+            starts: dict with 'h' and 'z' tensors from real experiences
+            num_variants: number of perturbed rollouts per starting latent
+            perturb_std: standard deviation of Gaussian noise to apply to latents
+        """
         self.actor_optimizer.zero_grad()
         self.critic_optimizer.zero_grad()
-        
-        h = starts['h']
-        z = starts['z']
-        B = h.shape[0]
-        
+
+        h_starts = starts['h']
+        z_starts = starts['z']
+
         imagined_rewards = []
         imagined_values = []
         imagined_log_probs = []
-        
-        h_current = h
-        z_current = z
-        
-        for t in range(self.imagine_horizon):
-            action, log_prob, mean = self.actor(h_current, z_current)
-            imagined_log_probs.append(log_prob)
+
+        B = h_starts.shape[0]
+
+        for i in range(B):  # Loop over each real start
+            h0 = h_starts[i:i+1]  # Keep batch dimension
+            z0 = z_starts[i:i+1]
             
-            value = self.critic(h_current, z_current)
-            imagined_values.append(value)
-            
-            reward = self.reward_predictor(h_current.detach(), z_current.detach())
-            if reward.dim() == 2:
-                reward = reward.squeeze(-1)
-            imagined_rewards.append(reward.detach())
-            
-            with torch.no_grad():
-                rnn_input = torch.cat([z_current, action.detach()], dim=-1)
-                h_next = self.rssm.rnn(rnn_input, h_current)
-                z_mean, z_std = self.rssm.prior(h_next)
-                z_next = self.rssm.sample_gaussian(z_mean, z_std)
-                h_current = h_next.detach()
-                z_current = z_next.detach()
-        
-        imagined_rewards = torch.stack(imagined_rewards, dim=1)
-        imagined_values = torch.stack(imagined_values, dim=1)
-        imagined_log_probs = torch.stack(imagined_log_probs, dim=1)
-        
+            for v in range(num_variants):  # Loop over perturbed variants
+                # Apply small Gaussian perturbation
+                h_current = h0 + torch.randn_like(h0) * perturb_std
+                z_current = z0 + torch.randn_like(z0) * perturb_std
+
+                variant_rewards = []
+                variant_values = []
+                variant_log_probs = []
+
+                for t in range(self.imagine_horizon):
+                    action, log_prob, mean = self.actor(h_current, z_current)
+                    variant_log_probs.append(log_prob)
+                    
+                    value = self.critic(h_current, z_current)
+                    variant_values.append(value)
+                    
+                    reward = self.reward_predictor(h_current.detach(), z_current.detach())
+                    if reward.dim() == 2:
+                        reward = reward.squeeze(-1)
+                    variant_rewards.append(reward.detach())
+                    
+                    # Next latent step
+                    with torch.no_grad():
+                        rnn_input = torch.cat([z_current, action.detach()], dim=-1)
+                        h_next = self.rssm.rnn(rnn_input, h_current)
+                        z_mean, z_std = self.rssm.prior(h_next)
+                        z_next = self.rssm.sample_gaussian(z_mean, z_std)
+                        h_current = h_next.detach()
+                        z_current = z_next.detach()
+
+                # Stack this variant's trajectory
+                imagined_rewards.append(torch.stack(variant_rewards, dim=0))
+                imagined_values.append(torch.stack(variant_values, dim=0))
+                imagined_log_probs.append(torch.stack(variant_log_probs, dim=0))
+
+        # Convert lists into tensors of shape (B*num_variants, imagine_horizon, ...)
+        imagined_rewards = torch.stack(imagined_rewards, dim=0).transpose(0,1)  # shape (B*num_variants, T)
+        imagined_values = torch.stack(imagined_values, dim=0).transpose(0,1)
+        imagined_log_probs = torch.stack(imagined_log_probs, dim=0).transpose(0,1)
+
         bootstrap = imagined_values[:, -1].detach()
         returns = self.lambda_return(
             imagined_rewards, imagined_values.detach(), bootstrap, 
             self.discount, self.lam
         )
-        
+
         critic_loss = F.mse_loss(imagined_values.view(-1), returns.view(-1)) * self.value_scale
         advantages = returns - imagined_values.detach()
         actor_loss = -(imagined_log_probs * advantages.detach()).mean() * self.actor_scale
-        
+
         if self.entropy_scale > 0:
             entropy_loss = imagined_log_probs.mean() * self.entropy_scale
             actor_loss = actor_loss + entropy_loss
-        
+
         total_loss = critic_loss + actor_loss
         total_loss.backward()
-        
+
         torch.nn.utils.clip_grad_norm_(self.actor.parameters(), 100.0)
         torch.nn.utils.clip_grad_norm_(self.critic.parameters(), 100.0)
-        
+
         self.actor_optimizer.step()
         self.critic_optimizer.step()
-        
+
         return {
             'actor_loss': actor_loss.item(),
             'critic_loss': critic_loss.item(),
